@@ -17,9 +17,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use zbus::blocking::{connection, Connection};
 use zbus::fdo::RequestNameFlags;
-use zbus::zvariant::Value;
+use zbus::{block_on, connection, Connection, Variant};
 
 use rclone_ui_core::identity::{identity, DBUS_INTERFACE as IFACE, DBUS_PATH as PATH};
 const POLL: Duration = Duration::from_secs(2);
@@ -50,22 +49,22 @@ impl Shared {
             return;
         }
         if let Some(c) = self.conn.get() {
-            let _ = c.emit_signal(None::<&str>, PATH, IFACE, "ItemsChanged", &(paths,));
+            let _ = block_on(c.emit_signal(None::<&str>, PATH, IFACE, "ItemsChanged", &(paths,)));
         }
     }
 
-    fn emit_properties(&self, changed: HashMap<&str, Value<'_>>) {
+    fn emit_properties(&self, changed: HashMap<&str, Variant<'_>>) {
         if changed.is_empty() {
             return;
         }
         if let Some(c) = self.conn.get() {
-            let _ = c.emit_signal(
+            let _ = block_on(c.emit_signal(
                 None::<&str>,
                 PATH,
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
                 &(IFACE, changed, Vec::<&str>::new()),
-            );
+            ));
         }
     }
 
@@ -283,14 +282,14 @@ fn poll_once(shared: &Shared, mem: &mut Memory, history: &mut History) {
                 i.mount_path.clone(),
             )
         };
-        let mut map: HashMap<&str, Value<'_>> = HashMap::new();
+        let mut map: HashMap<&str, Variant<'_>> = HashMap::new();
         for p in &changed_props {
             let v = match *p {
                 "Health" => &h,
                 "StatusJson" => &s,
                 _ => &m,
             };
-            map.insert(p, Value::from(v.as_str()));
+            map.insert(p, Variant::from(v.as_str()));
         }
         shared.emit_properties(map);
     }
@@ -430,14 +429,16 @@ pub fn run() -> i32 {
         conn: OnceLock::new(),
         tx: Mutex::new(tx),
     });
-    // The builder's own `name()` queues behind an existing owner; ask not to be queued.
-    let built = connection::Builder::session()
-        .and_then(|b| b.serve_at(PATH, Service(shared.clone())))
-        .and_then(connection::Builder::build)
-        .and_then(|c| {
-            c.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())
-                .map(|_| c)
-        });
+    // Do not queue behind or replace a running daemon.
+    let built = block_on(async {
+        let c = connection::Builder::session()
+            .serve_at(PATH, Service(shared.clone()))
+            .build()
+            .await?;
+        c.request_name_with_flags(name, RequestNameFlags::DO_NOT_QUEUE)
+            .await?;
+        Ok(c)
+    });
     let conn = match built {
         Ok(c) => c,
         Err(zbus::Error::NameTaken) => {
